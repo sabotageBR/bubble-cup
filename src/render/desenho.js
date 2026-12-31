@@ -6,6 +6,7 @@
 // disparo, e a proxima perola sai da concha e voa ate a boca. Mais o HUD. Nao toca portal, audio nem
 // salvamento: a logica (src/jogo) nao sabe de nada disto, so o desenho.
 import { IMG, BOCA, CORES_ARTE, fundo } from './arte.js';
+import { pintarCenario, sombra, sombrasDaGrade } from './luz.js';
 import { posicao, LARG, Y_CANHAO, X_CANHAO, LIMITE, ALT, R, cada } from '../jogo/grade.js';
 import { pontoNoVoo, tirosRestantes, peixesNoTabuleiro } from '../jogo/partida.js';
 import { simular } from '../jogo/tiro.js';
@@ -61,13 +62,48 @@ export function lugarProxima(L) {
 /**
  * @typedef {{ x: number, y: number, vx: number, vy: number }} Mola
  * @typedef {{ x: number, y: number, vx: number, vy: number, p: any, rot: number, espera: number, quiques: number, chao: number }} Corpo
- * @typedef {{ tipo: string, x: number, y: number, vx: number, vy: number, vida: number, max: number, p?: any, txt?: string, cor?: string, tam?: number, rot?: number, espera?: number }} Particula
+ * @typedef {{ tipo: string, x: number, y: number, vx: number, vy: number, vida: number, max: number, p: any, txt: string, cor: string, tam: number, espera: number, ordem: number }} Particula
  */
+
+/** Lugares fixos de particula, reaproveitados (tipo '' = livre): a queda grande nao deixa lixo na memoria. */
+const LUGARES = 200;
+/** As que podem sumir antes da hora se faltar lugar (texto, estouro e peixe ficam). */
+const MIUDAS = { gota: true, bolhinha: true, respingo: true };
+
+/**
+ * Pega um lugar livre; sem nenhum, o da miuda mais antiga.
+ * @param {ReturnType<typeof criarEfeitos>} fx @param {string} tipo
+ * @param {number} x @param {number} y @param {number} vx @param {number} vy @param {number} vida @returns {Particula}
+ */
+function nova(fx, tipo, x, y, vx, vy, vida) {
+  const l = fx.lista;
+  let q = null;
+  for (let i = 0; i < l.length; i++) {
+    const c = l[(fx.cursor + i) % l.length];
+    if (!c.tipo) { q = c; fx.cursor = (fx.cursor + i + 1) % l.length; break; }
+  }
+  if (!q) for (const c of l) if (c.tipo in MIUDAS && (!q || c.ordem < q.ordem)) q = c;
+  if (!q) for (const c of l) if (!q || c.ordem < q.ordem) q = c;
+  const p = /** @type {Particula} */ (q);
+  p.tipo = tipo;
+  p.x = x;
+  p.y = y;
+  p.vx = vx;
+  p.vy = vy;
+  p.vida = p.max = vida;
+  p.p = null;
+  p.txt = p.cor = '';
+  p.tam = p.espera = 0;
+  p.ordem = fx.ordem++;
+  return p;
+}
 
 export function criarEfeitos() {
   return {
     /** @type {Particula[]} */
-    lista: [],
+    lista: Array.from({ length: LUGARES }, () => ({ tipo: '', x: 0, y: 0, vx: 0, vy: 0, vida: 0, max: 1, p: null, txt: '', cor: '', tam: 0, espera: 0, ordem: 0 })),
+    cursor: 0,
+    ordem: 0,
     /** molas ativas, por objeto de perola da grade */
     /** @type {Map<any, Mola>} */
     molas: new Map(),
@@ -78,7 +114,6 @@ export function criarEfeitos() {
     /** @type {WeakMap<any, number>} */
     fases: new WeakMap(),
     nFases: 0,
-    tremor: 0,
     /** deslocamento vertical do tabuleiro (fileira nova descendo, com mola), em unidades */
     desce: 0,
     desceV: 0,
@@ -119,7 +154,7 @@ function gotas(fx, x, y, cor, n, forca) {
   for (let i = 0; i < n; i++) {
     const a = (i / n) * Math.PI * 2 + x * 1.7 + y;
     const v = forca * (0.6 + ((i * 37) % 10) / 22);
-    fx.lista.push({ tipo: 'gota', x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - forca * 0.4, vida: 0.5, max: 0.5, cor });
+    nova(fx, 'gota', x, y, Math.cos(a) * v, Math.sin(a) * v - forca * 0.4, 0.5).cor = cor;
   }
 }
 
@@ -160,7 +195,10 @@ export function efeitoJogador(fx, ev, t, grade) {
     for (const pe of r.estouradas) {
       const espera = Math.hypot(pe.x - ev.x, pe.y - ev.y) * 0.028;
       ultima = Math.max(ultima, espera);
-      fx.lista.push({ tipo: 'estoura', x: pe.x, y: pe.y, vx: 0, vy: 0, vida: espera + 0.18, max: 0.18, p: pe.p, espera });
+      const q = nova(fx, 'estoura', pe.x, pe.y, 0, 0, espera + 0.18);
+      q.max = 0.18;
+      q.p = pe.p;
+      q.espera = espera;
     }
     // o que ficou solto despenca logo depois do ultimo estouro, com um tremidinho antes
     for (const pe of r.caidas) {
@@ -168,14 +206,15 @@ export function efeitoJogador(fx, ev, t, grade) {
       fx.corpos.push({ x: pe.x, y: pe.y, vx, vy: -2 - ((pe.c + pe.r) % 3), p: pe.p, rot: 0, espera: ultima + 0.06, quiques: 0, chao: 0 });
     }
     if (r.explodiu) {
-      fx.lista.push({ tipo: 'onda', x: ev.x, y: ev.y, vx: 0, vy: 0, vida: 0.5, max: 0.5 });
-      fx.tremor = Math.max(fx.tremor, 0.35);
+      nova(fx, 'onda', ev.x, ev.y, 0, 0, 0.5);
     }
     if (ev.pontos > 0) {
-      fx.lista.push({ tipo: 'texto', x: Math.max(4, Math.min(LARG - 4, ev.x)), y: Math.max(3.2, ev.y - 1), vx: 0, vy: -3, vida: 1.1, max: 1.1, txt: `+${ev.pontos}`, tam: r.caidas.length >= 10 ? 2.6 : r.caidas.length >= 4 ? 2 : 1.5, cor: r.caidas.length >= 10 ? '#ffd23f' : '#ffffff' });
+      const q = nova(fx, 'texto', Math.max(4, Math.min(LARG - 4, ev.x)), Math.max(3.2, ev.y - 1), 0, -3, 1.1);
+      q.txt = `+${ev.pontos}`;
+      q.tam = r.caidas.length >= 10 ? 2.6 : r.caidas.length >= 4 ? 2 : 1.5;
+      q.cor = r.caidas.length >= 10 ? '#ffd23f' : '#ffffff';
     }
     if (r.caidas.length >= 10) {
-      fx.tremor = Math.max(fx.tremor, 0.5);
       fx.faixas.push({ txt: t(r.caidas.length >= 20 ? 'quedaEnorme' : 'quedaGrande'), vida: 1.4, max: 1.4, cor: '#ffd23f' });
     } else if (ev.combo >= 3) fx.faixas.push({ txt: t('combo', { n: ev.combo }), vida: 0.9, max: 0.9, cor: '#7fe7e0' });
   } else if (ev.tipo === 'linha') {
@@ -191,13 +230,13 @@ export function efeitoJogador(fx, ev, t, grade) {
     fx.flash = 0.5;
     fx.faixas.push({ txt: ev.pontos ? `${t('transbordou')} ${ev.pontos}` : t('transbordou'), vida: 1.5, max: 1.5, cor: '#ff8a7a' });
   } else if (ev.tipo === 'gelo') {
-    for (const pe of ev.pecas) fx.lista.push({ tipo: 'brilho', x: pe.x, y: pe.y, vx: 0, vy: 0, vida: 0.4, max: 0.4 });
+    for (const pe of ev.pecas) nova(fx, 'brilho', pe.x, pe.y, 0, 0, 0.4);
   }
 }
 
 /** Texto que sobe junto ao placar do rival. @param {ReturnType<typeof criarEfeitos>} fx @param {any} ev */
 export function efeitoRival(fx, ev) {
-  if (ev.tipo === 'pouso' && ev.pontos > 0) fx.lista.push({ tipo: 'rival', x: 0, y: 0, vx: 0, vy: -26, vida: 1, max: 1, txt: `+${ev.pontos}` });
+  if (ev.tipo === 'pouso' && ev.pontos > 0) nova(fx, 'rival', 0, 0, 0, -26, 1).txt = `+${ev.pontos}`;
 }
 
 /**
@@ -209,16 +248,17 @@ export function efeitoRival(fx, ev) {
 export function passoEfeitos(fx, dt, pt = null, mirando = false) {
   // particulas simples
   for (const p of fx.lista) {
+    if (!p.tipo) continue;
     p.vida -= dt;
     if (p.tipo === 'estoura') {
-      if (p.espera !== undefined && p.espera > 0) {
+      if (p.espera > 0) {
         p.espera -= dt;
         if (p.espera <= 0) {
           const cor = p.p.tipo === 'n' ? HEX[p.p.cor] || '#fff' : '#cfefff';
           gotas(fx, p.x, p.y, cor, 7, 9);
-          fx.lista.push({ tipo: 'brilho', x: p.x, y: p.y, vx: 0, vy: 0, vida: 0.32, max: 0.32 });
-          fx.lista.push({ tipo: 'anel', x: p.x, y: p.y, vx: 0, vy: 0, vida: 0.28, max: 0.28, cor });
-          if (p.p.tipo === 'peixe') fx.lista.push({ tipo: 'peixe', x: p.x, y: p.y, vx: p.x < LARG / 2 ? -7 : 7, vy: -6, vida: 1.6, max: 1.6, p: p.p });
+          nova(fx, 'brilho', p.x, p.y, 0, 0, 0.32);
+          nova(fx, 'anel', p.x, p.y, 0, 0, 0.28).cor = cor;
+          if (p.p.tipo === 'peixe') nova(fx, 'peixe', p.x, p.y, p.x < LARG / 2 ? -7 : 7, -6, 1.6).p = p.p;
         }
       }
       continue;
@@ -274,17 +314,19 @@ export function passoEfeitos(fx, dt, pt = null, mirando = false) {
     }
   }
   // depois de quicar e rolar um pouco, cada uma espirra
-  fx.corpos = fx.corpos.filter((c) => {
+  let ficam = 0;
+  for (const c of cs) {
     const acabou = c.quiques >= 2 || c.chao > 0.45 || c.y > ALTURA_TAB;
-    if (acabou) {
+    if (!acabou) cs[ficam++] = c;
+    else {
       const cor = c.p.tipo === 'n' ? HEX[c.p.cor] || '#fff' : '#cfefff';
       gotas(fx, c.x, c.y, cor, 6, 8);
-      fx.lista.push({ tipo: 'respingo', x: c.x, y: c.y, vx: 0, vy: 0, vida: 0.32, max: 0.32 });
-      if (c.p.tipo === 'peixe') fx.lista.push({ tipo: 'peixe', x: c.x, y: c.y, vx: c.vx > 0 ? 7 : -7, vy: -7, vida: 1.6, max: 1.6, p: c.p });
+      nova(fx, 'respingo', c.x, c.y, 0, 0, 0.32);
+      if (c.p.tipo === 'peixe') nova(fx, 'peixe', c.x, c.y, c.vx > 0 ? 7 : -7, -7, 1.6).p = c.p;
     }
-    return !acabou;
-  });
-  fx.lista = fx.lista.filter((p) => p.vida > 0 && p.y < ALTURA_TAB + 6);
+  }
+  cs.length = ficam;
+  for (const p of fx.lista) if (p.tipo && (p.vida <= 0 || p.y >= ALTURA_TAB + 6)) { p.tipo = ''; p.p = null; }
   // molas das perolas da grade
   for (const [p, m] of fx.molas) {
     const passos = Math.max(1, Math.ceil(dt / (1 / 120)));
@@ -324,9 +366,8 @@ export function passoEfeitos(fx, dt, pt = null, mirando = false) {
   ca.troca = Math.min(1, ca.troca + dt / 0.2);
   ca.folego += ((mirando ? 1 : 0) - ca.folego) * Math.min(1, dt * 5);
   if (ca.sopro >= 0 && ca.sopro < dt * 1.5) {
-    for (let i = 0; i < 4; i++) fx.lista.push({ tipo: 'bolhinha', x: X_CANHAO + (i - 1.5) * 0.4, y: Y_CANHAO + 0.6, vx: (i - 1.5) * 2, vy: -2 - i, vida: 0.7, max: 0.7, tam: 0.35 + (i % 2) * 0.2 });
+    for (let i = 0; i < 4; i++) nova(fx, 'bolhinha', X_CANHAO + (i - 1.5) * 0.4, Y_CANHAO + 0.6, (i - 1.5) * 2, -2 - i, 0.7).tam = 0.35 + (i % 2) * 0.2;
   }
-  fx.tremor = Math.max(0, fx.tremor - dt);
   fx.flash = Math.max(0, fx.flash - dt);
   for (const fa of fx.faixas) fa.vida -= dt;
   fx.faixas = fx.faixas.filter((fa) => fa.vida > 0);
@@ -376,8 +417,35 @@ export function perola(g, p, X, Y, d, sx = 1, sy = 1, ang = 0) {
   if (deformada) g.restore();
 }
 
-/** Fundo cobrindo a tela. @param {CanvasRenderingContext2D} g @param {number} W @param {number} H @param {string} nome */
-export function desenharFundo(g, W, H, nome) {
+/**
+ * Perola caindo ou rolando: o corpo gira e a luz fica no alto. Nas lisas, quem mostra o giro e o veio de nacar, que
+ * aparece aos poucos. Bomba e peixe giram inteiros.
+ * @param {CanvasRenderingContext2D} g @param {any} p @param {number} X @param {number} Y @param {number} d @param {number} rot
+ */
+function perolaRolando(g, p, X, Y, d, rot) {
+  const nome = p.tipo === 'arco' || p.tipo === 'pedra' ? p.tipo : '';
+  const inteira = p.tipo === 'bomba' || p.tipo === 'peixe' || (nome && !IMG[`corpo-${nome}`]);
+  if (!inteira && !nome) perola(g, p, X, Y, d);
+  if (!inteira && !nome && (p.gelo || !IMG.veio)) return;
+  g.save();
+  g.translate(X, Y);
+  g.rotate(rot);
+  if (inteira) perola(g, p, 0, 0, d);
+  else if (nome) g.drawImage(IMG[`corpo-${nome}`], -d / 2, -d / 2, d, d);
+  else {
+    g.globalAlpha = Math.min(1, Math.abs(rot) * 1.4);
+    g.drawImage(IMG.veio, -d / 2, -d / 2, d, d);
+  }
+  g.restore();
+  if (nome && !inteira) g.drawImage(IMG[`brilho-${nome}`], X - d / 2, Y - d / 2, d, d);
+}
+
+/**
+ * Fundo cobrindo a tela, com a luz da agua.
+ * @param {CanvasRenderingContext2D} g @param {number} W @param {number} H @param {string} nome @param {number} t
+ * @param {import('./luz.js').Painel|null} [painel] o do tabuleiro, na partida
+ */
+export function desenharFundo(g, W, H, nome, t, painel = null) {
   const im = fundo(nome, W / H < 1.05);
   if (!im) {
     const gr = g.createLinearGradient(0, 0, 0, H);
@@ -385,12 +453,10 @@ export function desenharFundo(g, W, H, nome) {
     gr.addColorStop(1, '#0b5a8a');
     g.fillStyle = gr;
     g.fillRect(0, 0, W, H);
+    if (painel) { painel.vidro(g); painel.borda(g); }
     return;
   }
-  const s = Math.max(W / im.width, H / im.height);
-  const w = im.width * s;
-  const h = im.height * s;
-  g.drawImage(im, (W - w) / 2, (H - h) / 2, w, h);
+  pintarCenario(g, W, H, nome, im, t, painel);
 }
 
 /** @param {CanvasRenderingContext2D} g */
@@ -402,6 +468,47 @@ function rrect(g, x, y, w, h, r) {
   g.arcTo(x, y + h, x, y, r);
   g.arcTo(x, y, x + w, y, r);
   g.closePath();
+}
+
+/** @type {{ L: Layout|null, p: import('./luz.js').Painel|null }} */
+const guardado = { L: null, p: null };
+/** O painel do tabuleiro: vidro com degrade e, por cima da luz, a borda com um filete aceso por dentro. @param {Layout} L */
+function painelDe(L) {
+  if (guardado.L === L && guardado.p) return guardado.p;
+  const k = L.k;
+  const x = L.ox - k * 0.3;
+  const y = L.oy - k * 0.3;
+  const w = LARG * k + k * 0.6;
+  const h = (Y_CANHAO - 1.2) * k + k * 0.3;
+  const r = k * 0.8;
+  guardado.L = L;
+  guardado.p = {
+    x, y, w, h, r, opaco: 0.45,
+    vidro(g) {
+      const v = g.createLinearGradient(0, y, 0, y + h);
+      v.addColorStop(0, 'rgba(14, 58, 104, 0.38)');
+      v.addColorStop(0.55, 'rgba(8, 36, 72, 0.44)');
+      v.addColorStop(1, 'rgba(5, 24, 54, 0.52)');
+      g.fillStyle = v;
+      rrect(g, x, y, w, h, r);
+      g.fill();
+    },
+    borda(g) {
+      const b = Math.max(2, k * 0.14);
+      g.lineWidth = b;
+      g.strokeStyle = 'rgba(127, 231, 224, 0.55)';
+      rrect(g, x, y, w, h, r);
+      g.stroke();
+      const f = g.createLinearGradient(0, y, 0, y + h * 0.7);
+      f.addColorStop(0, 'rgba(232, 255, 252, 0.6)');
+      f.addColorStop(1, 'rgba(232, 255, 252, 0)');
+      g.lineWidth = Math.max(1, k * 0.06);
+      g.strokeStyle = f;
+      rrect(g, x + b, y + b, w - 2 * b, h - 2 * b, r - b);
+      g.stroke();
+    },
+  };
+  return guardado.p;
 }
 
 /** Texto com contorno escuro (leitura sobre o fundo). @param {CanvasRenderingContext2D} g */
@@ -445,21 +552,8 @@ function direcaoNoVoo(traj, s) {
 export function desenharPartida(g, pt, L, fx, o) {
   const { k } = L;
   const j = pt.jogador;
-  const tremX = fx.tremor > 0 ? Math.sin(o.t * 80) * fx.tremor * k * 0.5 : 0;
-  desenharFundo(g, L.W, L.H, o.fundo);
+  desenharFundo(g, L.W, L.H, o.fundo, o.t, painelDe(L));
   g.save();
-  g.translate(tremX, 0);
-  // moldura do tabuleiro
-  const bx = L.ox - k * 0.3;
-  const by = L.oy - k * 0.3;
-  const bw = LARG * k + k * 0.6;
-  const bh = (Y_CANHAO - 1.2) * k + k * 0.3;
-  g.fillStyle = 'rgba(8, 36, 72, 0.42)';
-  rrect(g, bx, by, bw, bh, k * 0.8);
-  g.fill();
-  g.lineWidth = Math.max(2, k * 0.14);
-  g.strokeStyle = 'rgba(127, 231, 224, 0.55)';
-  g.stroke();
   // linha de limite
   const yLim = L.oy + (R + ALT * LIMITE - ALT * 0.5) * k;
   let baixo = -1;
@@ -477,6 +571,7 @@ export function desenharPartida(g, pt, L, fx, o) {
   // perolas: posicao da grade + boiar + mola (as que estao embaladas esticam na direcao do movimento)
   const d = 2 * R * k * 1.04;
   const desce = fx.desce * k;
+  sombrasDaGrade(g, j.grade, L.ox, L.oy + desce, k, d);
   cada(j.grade, (p, r, c) => {
     const pos = posicao(j.grade, r, c);
     const ph = fase(fx, p);
@@ -541,6 +636,7 @@ export function desenharPartida(g, pt, L, fx, o) {
     }
     g.globalAlpha = 1;
     const q = pontoNoVoo(v.traj, f);
+    if (q.y < PISO) sombra(g, L.ox + q.x * k, L.oy + q.y * k, d);
     let sx = 1.12;
     let sy = 0.9;
     let ang = direcaoNoVoo(v.traj, s);
@@ -557,13 +653,10 @@ export function desenharPartida(g, pt, L, fx, o) {
   }
 
   // o que cai (atras do canhao; com um tremidinho antes de soltar)
+  for (const c of fx.corpos) sombra(g, L.ox + c.x * k, L.oy + c.y * k, d);
   for (const c of fx.corpos) {
     const tremeX = c.espera > 0 ? Math.sin(o.t * 70 + c.x) * 0.06 : 0;
-    g.save();
-    g.translate(L.ox + (c.x + tremeX) * k, L.oy + c.y * k);
-    g.rotate(c.rot);
-    perola(g, c.p, 0, 0, d);
-    g.restore();
+    perolaRolando(g, c.p, L.ox + (c.x + tremeX) * k, L.oy + c.y * k, d, c.rot);
   }
 
   // canhao e concha
@@ -590,13 +683,14 @@ export function desenharPartida(g, pt, L, fx, o) {
     texto(g, String(rest), x, y, k * 1.5, rest <= 3 ? '#ff8a7a' : '#ffffff');
   }
 
-  // particulas
+  // particulas (o texto dos pontos por ultimo, por cima delas)
   for (const p of fx.lista) {
+    if (!p.tipo || p.tipo === 'texto' || p.tipo === 'rival') continue;
     const X = L.ox + p.x * k;
     const Y = L.oy + p.y * k;
     const f = p.vida / p.max;
     if (p.tipo === 'estoura') {
-      if (p.espera !== undefined && p.espera > 0) perola(g, p.p, X, Y, d);
+      if (p.espera > 0) perola(g, p.p, X, Y, d);
       else {
         // incha e some
         const kk = Math.max(0, Math.min(1, f));
@@ -638,10 +732,13 @@ export function desenharPartida(g, pt, L, fx, o) {
       const s = p.tipo === 'onda' ? d * (1 + (1 - f) * 4) : d * (0.8 + (1 - f) * 1.2);
       g.globalAlpha = f;
       g.drawImage(IMG.respingo, X - s / 2, Y - s * 0.6, s, s);
-    } else if (p.tipo === 'texto') {
-      g.globalAlpha = Math.min(1, f * 2.5);
-      texto(g, p.txt || '', X, Y, k * (p.tam || 1.5), p.cor);
     }
+    g.globalAlpha = 1;
+  }
+  for (const p of fx.lista) {
+    if (p.tipo !== 'texto') continue;
+    g.globalAlpha = Math.min(1, (p.vida / p.max) * 2.5);
+    texto(g, p.txt, L.ox + p.x * k, L.oy + p.y * k, k * (p.tam || 1.5), p.cor);
     g.globalAlpha = 1;
   }
   g.restore();
@@ -850,7 +947,7 @@ function hud(g, pt, L, fx, o) {
 
 /** Desenho so do fundo (menus). @param {CanvasRenderingContext2D} g @param {number} W @param {number} H @param {string} nome @param {number} t */
 export function desenharMenu(g, W, H, nome, t) {
-  desenharFundo(g, W, H, nome);
+  desenharFundo(g, W, H, nome, t);
   const b = IMG.bolha;
   if (!b) return;
   for (let i = 0; i < 9; i++) {

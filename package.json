@@ -1,6 +1,6 @@
 {
   "name": "bubble-cup",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Bubble Cup: bubble shooter num recife de coral com copas contra rivais-bot (chave de 8, partidas de 2 min lado a lado), liga, aventura e sala de troféus. Poki, CrazyGames e californiagames.io.",
   "type": "module",

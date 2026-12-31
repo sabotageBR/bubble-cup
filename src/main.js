@@ -12,8 +12,10 @@
 //     gratis do mesmo tamanho ao lado;
 //  8. ESC, espaco ou P pausam; aba oculta pausa; o mudo do portal nao desfaz o do jogador;
 //  9. portal.intervaloSoNoClique (Y8): o intervalo so sai logo depois de um clique num botao (Jogar da chave,
-//     Nova copa, Continuar da derrota, ou o "Continuar" entre fases) e a 180 s ou mais do anterior;
-//     portal.pausaNoBlur (Y8): perder o foco abre a pausa.
+//     Aceitar da derrota, Nova copa, Aventura e Desafio do recife, ou o "Continuar" entre fases), ja depois da
+//     1a rodada da sessao e em todo clique (a frequencia e do SDK; o piso local conta so do ultimo anuncio que
+//     APARECEU, src/jogo/anuncios.js). Com intervalo a pedir, a chave espera o "Jogar" (sem a contagem, que nunca
+//     pede anuncio); portal.pausaNoBlur (Y8): perder o foco abre a pausa.
 import { portal, PLATAFORMA } from './core/plataforma.js';
 import { criarArmazem } from './core/armazenamento.js';
 import { criarAudio } from './core/audio.js';
@@ -32,12 +34,12 @@ import { criarCopa, adversario, configPartida, registrar, colocacao, somarLiga, 
 import { fase as faseAventura, FASES, RECIFES, FASES_SEM_DERROTA } from './jogo/aventura.js';
 import { statsVazias, conquistados, skinsLiberadas, somarLado, novidades, TROFEUS, SKINS } from './jogo/colecao.js';
 import { anguloPara, limitarAngulo } from './jogo/tiro.js';
+import { intervaloDevido, contagemChave, FOLGA_ANUNCIO } from './jogo/anuncios.js';
 import { X_CANHAO, Y_CANHAO, cada } from './jogo/grade.js';
 import { carregarArte } from './render/arte.js';
+import { medirRitmo } from './render/luz.js';
 import { layout, desenharPartida, desenharMenu, criarEfeitos, efeitoJogador, efeitoRival, passoEfeitos, naTela, noTabuleiro, lugarProxima } from './render/desenho.js';
 
-/** Sem intervalo comercial antes desta rodada (regra do estudio: nada nas primeiras 5 a 7 fases). */
-const RODADA_PRIMEIRO_INTERVALO = 6;
 /** Ajuda automatica: s sem estourar nada, ou tiros seguidos sem acertar. */
 const AJUDA_APOS = 9;
 const AJUDA_ERROS = 4;
@@ -95,6 +97,8 @@ const E = {
   anuncios: 0,
   /** um intervalo foi exibido nesta pausa: nada de video premiado ate o jogador voltar a jogar (QA) */
   anuncioNaPausa: false,
+  /** rodadas (partidas e fases) comecadas nesta sessao: na Y8 o intervalo so vem depois da 1a */
+  rodadasSessao: 0,
   encerrando: false,
   tratandoSemTiros: false,
   semProgresso: 0,
@@ -137,8 +141,15 @@ function salvarCopa() {
 
 // ------------------------------------------------------------------ portal: ganchos antes do init
 const laco = criarLaco({ passo, desenhar });
+/** tele.segundos do ultimo anuncio que APARECEU (intersticial ou premiado: os dois reiniciam o limite da Y8) */
+let ultimoAnuncio = -Infinity;
+/** um intervalo pedido ainda nao voltou (o clique repetido nao pede outro nem comeca a rodada por baixo) */
+let pedindo = false;
+/** portal que so aceita o intervalo logo depois de um clique num botao */
+const soNoClique = !!portal.intervaloSoNoClique;
 portal.onAdStart = () => {
   E.anuncios++;
+  ultimoAnuncio = tele.segundos;
   audio.mudoParaAnuncio();
   laco.pausar(true);
 };
@@ -157,7 +168,13 @@ portal.onSemAnuncios = () => { if (E.tela === 'chave') abrirChave(); };
 const congelado = () => E.pausado || E.pausaPortal || E.menu;
 const temVideo = () => portal.temVideo && !dbg.semAnuncio;
 
-/** Unico lugar com gameplayStart: gesto real do jogador, fora de pausa e de anuncio. */
+/**
+ * Portal que pede o gameplayStart no estado jogavel (adaptador com startSemGesto): ele sai quando a partida ou fase
+ * comeca, sem esperar o toque. O QA mede o tempo de carga ate ele (limite 20 s) e reprova sem o primeiro start.
+ */
+const DIRETO = !!portal.startSemGesto;
+
+/** Unico lugar com gameplayStart: gesto real do jogador (ou a rodada pronta, se o portal pede), fora de pausa e de anuncio. */
 function jogadorAgiu() {
   if (congelado() || portal.emAnuncio || E.tela !== 'jogo') return;
   E.jogou = true;
@@ -287,7 +304,9 @@ function medir() {
 }
 
 const btPausa = $('btPausa');
-function desenhar() {
+/** @param {number} [dt] tempo desde o quadro anterior */
+function desenhar(dt) {
+  medirRitmo(dt);
   const naPartida = E.tela === 'jogo';
   if (btPausa.hidden === naPartida) btPausa.hidden = !naPartida;
   const L = E.L || layout(W, H);
@@ -316,6 +335,7 @@ function primeiroQuadro() {
   if (carregouJa) return;
   carregouJa = true;
   portal.gameLoadingFinished();
+  if (DIRETO) jogadorAgiu();
   $('carregando').classList.add('saindo');
   setTimeout(() => $('carregando').remove(), 400);
 }
@@ -376,14 +396,16 @@ function abrirChave() {
     contagem: E.contagem,
   }, {
     jogar: async () => {
+      if (pedindo) return;
       som('clique');
       E.contagem = 0;
-      if (portal.intervaloSoNoClique) await intervalo({ clique: true });
+      if (soNoClique) await intervalo({ clique: true });
       comecarRodadaCopa();
     },
     bomba: () => pedirBomba(),
   });
-  if (E.contagem <= 0) E.contagem = c.ensino ? 3.2 : 6;
+  // Y8 com intervalo a pedir: sem contagem, a partida espera o clique em "Jogar" (o comeco sozinho nunca pede)
+  if (E.contagem <= 0) E.contagem = contagemChave({ soNoClique, devido: anuncioDevido(), ensino: !!c.ensino });
   telas.atualizarContagem(E.contagem);
 }
 
@@ -433,6 +455,7 @@ function iniciarPartidaCopa() {
 /** Comum a toda rodada (partida ou fase). */
 function comecarRodada() {
   E.anuncioNaPausa = false;
+  E.rodadasSessao++;
   E.tela = 'jogo';
   ui.hidden = true;
   E.encerrando = false;
@@ -447,6 +470,8 @@ function comecarRodada() {
   E.p.rodadas++;
   tele.fase(E.p.rodadas, 'start');
   salvar();
+  // na primeira carga o start sai no primeiroQuadro, depois do gameLoadingFinished
+  if (DIRETO && carregouJa) jogadorAgiu();
 }
 
 async function fimRodada() {
@@ -529,16 +554,17 @@ function abrirDerrota() {
         iniciarPartidaCopa();
       } else if (!temVideo()) abrirDerrota();
     },
-    aceitar: () => { som('clique'); aceitarDerrota(); },
+    aceitar: () => { if (pedindo) return; som('clique'); aceitarDerrota(true); },
   });
 }
 
-async function aceitarDerrota() {
+/** @param {boolean} [clique] veio do clique em "Aceitar" (sem video, ou no ensino, a derrota segue sozinha) */
+async function aceitarDerrota(clique = false) {
   const c = /** @type {import('./jogo/copa.js').Copa} */ (E.copa);
   const r = /** @type {any} */ (E.pt && E.pt.resultado) || { pontos: 0, pontosRival: 0 };
   registrar(c, false, r.pontos, r.pontosRival);
   ui.hidden = true;
-  await intervalo({ clique: true });
+  await intervalo({ clique });
   fimCopa();
 }
 
@@ -591,8 +617,9 @@ function fimCopa() {
     campeaoRival,
   }, {
     novaCopa: async () => {
+      if (pedindo) return;
       som('clique');
-      if (portal.intervaloSoNoClique) { E.anuncioNaPausa = false; await intervalo({ clique: true }); }
+      if (soNoClique) { E.anuncioNaPausa = false; await intervalo({ clique: true }); }
       novaCopaLiga();
     },
     recife: () => { som('clique'); abrirHub(); },
@@ -609,26 +636,35 @@ function avisarNovidades() {
   if (partes.length) mostrarDica(partes[0], 3.5);
 }
 
-/** s de jogo no ultimo intervalo pedido (so para o portal que exige clique) */
-let ultimoIntervalo = -Infinity;
+/** Ha intervalo comercial a pedir nesta pausa (src/jogo/anuncios.js)? */
+function anuncioDevido() {
+  if (dbg.semAnuncio || !portal.temAnuncios) return false;
+  return intervaloDevido({
+    soNoClique, rodadas: E.p.rodadas, rodadasSessao: E.rodadasSessao, segundos: tele.segundos, ultimoAnuncio, anuncioNaPausa: E.anuncioNaPausa,
+  });
+}
+
 /**
  * Intervalo comercial na pausa natural.
+ * Y8: nunca automatico. Em todo clique entre rodadas o pedido sai (a frequencia e do SDK, ~180 s de relogio); o
+ * piso local conta so do ultimo anuncio que APARECEU (onAdStart). NAO guardar a hora do pedido: o break pulado
+ * pelo SDK (adBreakDone sem beforeAd) volta na hora, o jogo segue no mesmo toque e o proximo clique pede de novo.
  * @param {{ clique?: boolean, seguir?: boolean }} o clique: chamado logo depois de um clique num botao;
  *   seguir: no portal que exige clique, pode mostrar o "Continuar" (#btSeguir) para pedir o intervalo
  */
 async function intervalo(o) {
-  if (dbg.semAnuncio || !portal.temAnuncios || E.p.rodadas < RODADA_PRIMEIRO_INTERVALO || E.anuncioNaPausa) return;
-  if (portal.intervaloSoNoClique) {
-    // Y8: nunca automatico; e o portal so exibe um a cada ~3 min, entao o pedido so sai quando pode sair de fato
-    if (tele.segundos - ultimoIntervalo < 180) return;
-    if (!o.clique) {
-      if (!o.seguir) return;
-      await esperarClique(/** @type {HTMLButtonElement} */ ($('btSeguir')));
-    }
+  if (pedindo || !anuncioDevido()) return;
+  if (soNoClique && !o.clique) {
+    if (!o.seguir) return;
+    await esperarClique(/** @type {HTMLButtonElement} */ ($('btSeguir')));
   }
-  ultimoIntervalo = tele.segundos;
+  pedindo = true;
   const antes = E.anuncios;
-  await portal.commercialBreak();
+  try {
+    await portal.commercialBreak();
+  } finally {
+    pedindo = false;
+  }
   if (E.anuncios > antes) E.anuncioNaPausa = true;
 }
 /** @param {HTMLButtonElement} bt */
@@ -757,8 +793,18 @@ function abrirHub() {
       tele.evento('semana', 'joga');
       abrirChave();
     },
-    aventura: () => { som('clique'); iniciarFase(E.p.fase > FASES ? 1 + (E.dia % FASES) : E.p.fase); },
-    desafio: () => { som('clique'); iniciarDesafio(); },
+    aventura: async () => {
+      if (pedindo) return;
+      som('clique');
+      if (soNoClique) await intervalo({ clique: true });
+      if (E.tela === 'hub') iniciarFase(E.p.fase > FASES ? 1 + (E.dia % FASES) : E.p.fase);
+    },
+    desafio: async () => {
+      if (pedindo) return;
+      som('clique');
+      if (soNoClique) await intervalo({ clique: true });
+      if (E.tela === 'hub') iniciarDesafio();
+    },
     trofeus: () => { som('clique'); abrirTrofeus(); },
     skins: () => { som('clique'); abrirSkins(); },
   });
@@ -1012,6 +1058,13 @@ if (dbg.ganchos) {
     },
     /** salta o contador de rodadas (provas do intervalo comercial) @param {number} n */
     rodadas(n) { E.p.rodadas = n; },
+    /** s de jogo (telemetria) e do ultimo anuncio que apareceu; um intervalo pedido em curso */
+    get segundos() { return tele.segundos; },
+    get ultimoAnuncio() { return ultimoAnuncio; },
+    get pedindo() { return pedindo; },
+    get devido() { return anuncioDevido(); },
+    /** faz de conta que ja passou o piso local desde o ultimo anuncio (provas do intervalo na Y8) */
+    folgaAnuncio() { ultimoAnuncio = Math.min(ultimoAnuncio, tele.segundos - FOLGA_ANUNCIO); },
     tirosRestantes() { return E.pt ? tirosRestantes(E.pt) : 0; },
     /** um quadro de video sem relogio real (?filme): avanca 1/fps e devolve o JPEG */
     quadro(fps = 30) {

@@ -2,11 +2,28 @@
 // Entrada unificada: Pointer Events (mouse e toque com o mesmo codigo, com captura; um
 // ponteiro ativo por vez, ou varios quando `multi()` diz que sim: 2 jogadores no toque) e teclado. Impede a pagina hospedeira de rolar (setas, espaco,
 // roda do mouse, arrasto de toque), como a Poki pede.
+//
+// Pointer Events no `document`, nao no `window` (2026-12-16): com o iPhone em pe, o portal que tem o jogo como
+// "landscape" gira o iframe (rotate(90deg)), e o Safari do iPhone so manda o toque para dentro desse iframe girado
+// onde o documento do jogo tem ouvinte de toque. A regiao de toque de um ouvinte no `window` nao acompanha o giro:
+// o toque nem chega ao jogo (nem pointerdown nem touchstart; nem o mouse sintetizado, se nada sob o dedo escuta
+// clique), e so os botoes com `click` respondiam. Com o ouvinte no `document` o toque chega inteiro, arraste
+// incluido (provado no simulador iOS 18.2 numa pagina que gira como a do portal; o Paws Chess, que ja escutava
+// `pointerover` no document, era o unico jogo do kit que respondia la). Ver `alvoDoPonteiro`.
 
 const TECLAS_ROLAGEM = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'Spacebar', 'PageUp', 'PageDown', 'Home', 'End']);
 
 /**
- * @param {HTMLElement|Window} alvo
+ * Onde escutar os Pointer Events: o `window` vira o `document` (ver o cabecalho); um elemento fica como esta.
+ * @param {HTMLElement|Window|Document} alvo
+ * @returns {EventTarget}
+ */
+export function alvoDoPonteiro(alvo) {
+  return typeof window !== 'undefined' && alvo === window && typeof document !== 'undefined' ? document : alvo;
+}
+
+/**
+ * @param {HTMLElement|Window|Document} alvo o `window` (escuta no `document`) ou o elemento do jogo
  * @param {{
  *   ponteiro: (fase: 'baixo'|'mover'|'cima', x: number, y: number, e: PointerEvent) => void,
  *   tecla: (codigo: string, baixo: boolean, e: KeyboardEvent) => void,
@@ -25,8 +42,9 @@ export function criarEntrada(alvo, o) {
   };
   /** @param {any} e */
   const ehUi = (e) => !!(e.target && e.target.closest && e.target.closest('button, .clicavel, input, label, .tela'));
+  const ponteiros = alvoDoPonteiro(alvo);
 
-  alvo.addEventListener('pointerdown', (/** @type {PointerEvent} */ e) => {
+  ponteiros.addEventListener('pointerdown', (/** @type {PointerEvent} */ e) => {
     primeiro();
     if (ehUi(e)) return;
     if (ativos.size && !ativos.has(e.pointerId) && !(o.multi && o.multi())) return;
@@ -34,7 +52,7 @@ export function criarEntrada(alvo, o) {
     try { /** @type {any} */ (e.target).setPointerCapture?.(e.pointerId); } catch { /* ignora */ }
     o.ponteiro('baixo', e.clientX, e.clientY, e);
   });
-  alvo.addEventListener('pointermove', (/** @type {PointerEvent} */ e) => {
+  ponteiros.addEventListener('pointermove', (/** @type {PointerEvent} */ e) => {
     if (ativos.size && !ativos.has(e.pointerId)) return;
     if (ehUi(e) && !ativos.size) return;
     o.ponteiro('mover', e.clientX, e.clientY, e);
@@ -43,8 +61,8 @@ export function criarEntrada(alvo, o) {
     if (!ativos.delete(e.pointerId)) return;
     o.ponteiro('cima', e.clientX, e.clientY, e);
   };
-  alvo.addEventListener('pointerup', soltar);
-  alvo.addEventListener('pointercancel', (/** @type {PointerEvent} */ e) => {
+  ponteiros.addEventListener('pointerup', soltar);
+  ponteiros.addEventListener('pointercancel', (/** @type {PointerEvent} */ e) => {
     ativos.delete(e.pointerId);
   });
   window.addEventListener('keydown', (e) => {
